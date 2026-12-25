@@ -24,7 +24,8 @@ _NEEDS = {"db.py": (db, ["get_list", "add_to_list", "rename_in_matches", "relink
           "stats.py": (_stats, ["COACHES", "FORMAT_CHOICES", "resolve_name", "match_points", "split_coaches",
                                 "MATCH_KINDS"]),
           "ui.py": (ui, ["table_png", "list_png", "GRAPHICS_VERSION", "fonts_installed"]),
-          "parser.py": (_parser, ["parse_stumps_pdf", "parse_summary_image", "read_pcb_sheet", "pcb_type"])}
+          "parser.py": (_parser, ["parse_stumps_pdf", "parse_summary_image", "read_pcb_sheet", "pcb_type",
+                                            "parse_pasted_sheet"])}
 _old = [f for f, (mod, names) in _NEEDS.items() if any(not hasattr(mod, n) for n in names)]
 if _old:
     st.error("**Update not finished:** " + ", ".join(f"`{f}`" for f in _old) + " on GitHub "
@@ -34,7 +35,8 @@ if _old:
     st.stop()
 
 from parser import (parse_stumps_pdf, parse_summary_image, read_pcb_sheet, blank_pcb_sheet, pcb_to_parsed,
-                    pcb_checks, pcb_image, PCB_HOW_OUT, PCB_MODEL)
+                    pcb_checks, pcb_image, PCB_HOW_OUT, PCB_MODEL,
+                    parse_pasted_sheet, PCB_CHAT_PROMPT)
 from stats import (NO_FORMAT, NOT_SET, BALLS, VENUES, OUTCOMES, INTRA, MATCH_KINDS, FORMAT_CHOICES, guess_ball,
                    TOSSES, INNINGS, guess_toss, guess_innings, POINTS_RULES, match_points,
                    players_of_match, mvp_table, dismissal_breakdown, HOW_OUT_LABELS,
@@ -1141,8 +1143,9 @@ def pcb_review(fid, name, raw, entry, api_key, model, store):
         st.image(_pcb_image_bytes(raw, name), width="stretch")
         st.caption("Click ⤢ on the photo to see it full size.")
     with c_info:
-        if entry.get("source") == "read":
-            st.caption("Read by Claude — check every name and number against the photo before adding it.")
+        if entry.get("source") in ("read", "paste"):
+            st.caption("Read by Claude" + (" in chat" if entry.get("source") == "paste" else "")
+                       + " — check every name and number against the photo before adding it.")
         unclear = [str(x) for x in sheet.get("unclear") or [] if str(x).strip()]
         if unclear:
             st.warning("Couldn't read clearly — check these:\n" + "\n".join(f"- {x}" for x in unclear))
@@ -1228,7 +1231,12 @@ def pcb_review(fid, name, raw, entry, api_key, model, store):
                 st.markdown("  \n".join(f"{'✅' if ok_ else '⚠️'} {m}" for ok_, m in checks))
     f1, f2 = st.columns([3, 1], vertical_alignment="center")
     ok = f1.checkbox("✅  I've checked this against the sheet — add it to the matches below", key=f"pcb_ok_{k}")
-    if api_key and f2.button("🔄  Read again", key=f"pcb_again_{k}", help="Reads the photo again (costs a few cents)."):
+    if not (api_key and entry.get("source") == "read"):
+        if f2.button("↩️  Start over", key=f"pcb_reset_{k}",
+                     help="Back to the choices for this photo — read it again in chat, or type it in."):
+            store.pop(fid, None)
+            st.rerun()
+    elif f2.button("🔄  Read again", key=f"pcb_again_{k}", help="Reads the photo again (costs a few cents)."):
         try:
             with st.spinner("Reading the score sheet again…"):
                 sheet2, usage = read_pcb_sheet(raw, name, api_key, model)
@@ -1253,11 +1261,8 @@ def pcb_section():
     st.caption("A photo or scan of the PCB official score sheet. **Maverick Cricket Club is our team** on these "
                "sheets — its players are saved, and the match is set as a PCB Official Club Cricket Match.")
     if not api_key:
-        st.info("Reading the handwriting automatically needs an Anthropic API key: add "
-                "`anthropic_api_key = \"…\"` to the app's Secrets"
-                + (" and `anthropic` to requirements.txt" if model == "no package" else "")
-                + ". Until then, choose **Type it in myself** and copy the sheet into the tables — the photo is shown "
-                  "beside them.")
+        st.caption("No API key is set, so the sheet is read in a Claude chat (free with your Claude plan): upload "
+                   "the photo, then follow the 3 steps beside it. Or type it in yourself.")
     ups = st.file_uploader("PCB score sheet(s) — photo or scan", type=["jpg", "jpeg", "png", "webp", "pdf"],
                            accept_multiple_files=True, key=f"pcb_up_{st.session_state.get('up_n', 0)}")
     store = st.session_state.setdefault("pcb_sheets", {})
@@ -1285,6 +1290,23 @@ def pcb_section():
                             c2.error(f"Couldn't read it: {str(e)[:200]}. Try a clearer photo, or type it in.")
                         else:
                             store[fid] = {"sheet": sheet, "ver": 1, "usage": usage, "source": "read"}
+                            st.rerun()
+                with c2.expander("💬  Read it in a Claude chat — no API key needed", expanded=not api_key):
+                    st.markdown("**1.** Copy these instructions (copy button, top right of the box).  \n"
+                                "**2.** Open Claude (claude.ai or the Claude app), attach this photo, paste the "
+                                "instructions and send.  \n"
+                                "**3.** Copy Claude's reply (the copy button on its code block) and paste it below.")
+                    st.code(PCB_CHAT_PROMPT, language=None, height=140, wrap_lines=True)
+                    pasted = st.text_area("Claude's reply", key=f"pcb_paste_{fid}", height=110,
+                                          placeholder='Paste here — it starts with  {"competition": …')
+                    if st.button("📥  Load it", key=f"pcb_load_{fid}", type="secondary" if api_key else "primary",
+                                 disabled=not (pasted or "").strip()):
+                        try:
+                            sheet = parse_pasted_sheet(pasted)
+                        except ValueError as e:
+                            st.error(str(e))
+                        else:
+                            store[fid] = {"sheet": sheet, "ver": 1, "source": "paste"}
                             st.rerun()
                 if c2.button("✍️  Type it in myself", key=f"pcb_blank_{fid}"):
                     store[fid] = {"sheet": blank_pcb_sheet(), "ver": 1, "source": "blank"}
