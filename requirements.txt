@@ -6,3 +6,4 @@ gspread
 pytesseract
 Pillow
 anthropic
+fonts-liberation 
