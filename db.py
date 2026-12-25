@@ -387,6 +387,33 @@ def delete_match(match_id):
     clear_cache()
 
 
+def replace_match(match_id, fields, bat_rows, bowl_rows, field_rows):
+    """Rewrite one saved match: change `fields` on its row in matches and replace ALL its batting,
+    bowling and fielding rows with the ones given (the Edit match screen). 4 reads, 4 writes."""
+    mid = str(match_id)
+    m = load("matches")
+    hit = m["match_id"].astype(str) == mid
+    if not hit.any():
+        raise ValueError(f"Match {mid} not found")
+    for col, val in fields.items():
+        if col in COLUMNS["matches"] and col != "match_id":
+            m[col] = m[col].astype(object)
+            m.loc[hit, col] = val
+    _overwrite("matches", m)
+    row = m[hit].iloc[0]
+    base = {"match_id": mid, "date": row["date"], "type": row["type"]}
+    counts = {}
+    for name, rows in (("batting", bat_rows), ("bowling", bowl_rows), ("fielding", field_rows)):
+        df = load(name)
+        keep = df[df["match_id"].astype(str) != mid]
+        extra = {"is_ours": True} if name != "fielding" else {}
+        new = pd.DataFrame([{**r, **base, **extra} for r in rows]).reindex(columns=COLUMNS[name])
+        _overwrite(name, pd.concat([keep, new], ignore_index=True) if len(new) else keep)
+        counts[name] = len(new)
+    clear_cache()
+    return counts
+
+
 def delete_team(team):
     for name in ("batting", "bowling", "fielding"):
         df = load(name)
