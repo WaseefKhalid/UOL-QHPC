@@ -386,6 +386,116 @@ def blank_pcb_sheet():
             "unclear": []}
 
 
+# ---- No API key: read the sheet in a Claude chat, paste the reply into the app ----
+PCB_CHAT_PROMPT = """Read the attached photo: a Pakistan Cricket Board (PCB) official club cricket score sheet, filled in by hand.
+It goes into my cricket stats app, so reply with ONE json code block in exactly the shape below and nothing else.
+Use null for a number you cannot read at all.
+
+{"competition": "", "team_a": "", "team_b": "", "date": "YYYY-MM-DD", "venue": "", "overs_per_side": 35,
+ "winner": "A or B or tie or draw or no result or unknown", "margin": "e.g. 11 runs or 3 wickets",
+ "toss_winner": "A or B or unknown", "man_of_the_match": "",
+ "innings": [{"batting_team": "A", "total": 0, "wickets": 0, "overs": 35.0, "extras": 0,
+   "batting": [{"name": "", "how_out": "caught", "fielder": "", "bowler": "", "runs": 0, "balls": 0, "fours": 0, "sixes": 0}],
+   "bowling": [{"name": "", "type": "RmF", "overs": 0.0, "maidens": 0, "runs": 0, "wickets": 0, "wides": 0, "no_balls": 0}]}],
+ "unclear": ["cells you could not read with confidence, e.g. Innings 2, Asif Ali balls"]}
+
+how_out is one of: """ + ", ".join(PCB_HOW_OUT) + """.
+Rules:
+""" + PCB_PROMPT.split("Rules:\n", 1)[1]
+
+_HOW_OUT_ALIASES = {
+    "c": "caught", "ct": "caught", "catch": "caught", "caught behind": "caught", "cb": "caught",
+    "c&b": "caught & bowled", "c & b": "caught & bowled", "caught and bowled": "caught & bowled",
+    "b": "bowled", "lbw b": "lbw", "leg before": "lbw", "ro": "run out", "runout": "run out",
+    "st": "stumped", "hw": "hit wicket", "retd hurt": "retired hurt", "retired": "retired hurt",
+    "retired out": "retired hurt", "no": "not out", "notout": "not out", "dnb": "did not bat",
+    "did not bat": "did not bat", "yet to bat": "did not bat"}
+
+
+def _pick_ab(v, sheet, extra):
+    """'A'/'B' from a letter or a team name; otherwise one of `extra` (lower-case) or 'unknown'."""
+    t = str(v or "").strip()
+    if t.upper() in ("A", "B"):
+        return t.upper()
+    if t.lower() in extra:
+        return t.lower()
+    for side in "AB":
+        name = str(sheet.get("team_" + side.lower()) or "").strip().lower()
+        if name and t.lower() and (t.lower() in name or name in t.lower()):
+            return side
+    return "unknown"
+
+
+def parse_pasted_sheet(text):
+    """The reply Claude gave in a chat (JSON, maybe inside ``` fences or with words around it) -> a sheet
+    dict in PCB_SCHEMA's shape. Raises ValueError with a plain message if it can't be used."""
+    import json
+    s = str(text or "").strip()
+    m = re.search(r"```(?:json)?\s*(.*?)```", s, re.S)
+    if m:
+        s = m.group(1)
+    i, j = s.find("{"), s.rfind("}")
+    if i < 0 or j <= i:
+        raise ValueError("No score sheet found in the pasted text — copy Claude's whole reply.")
+    try:
+        d = json.loads(s[i:j + 1])
+    except json.JSONDecodeError:
+        try:   # trailing commas are the usual slip
+            d = json.loads(re.sub(r",\s*([}\]])", r"\1", s[i:j + 1]))
+        except json.JSONDecodeError:
+            raise ValueError("The pasted text looks cut off or changed — copy Claude's whole reply again "
+                             "(use the copy button on its code block).")
+    if not isinstance(d, dict) or not isinstance(d.get("innings"), list) or not d["innings"]:
+        raise ValueError("That doesn't look like a score sheet — it has no innings.")
+    out = blank_pcb_sheet()
+    for key in ("competition", "team_a", "team_b", "date", "venue", "margin", "man_of_the_match"):
+        if d.get(key) is not None:
+            out[key] = str(d[key]).strip()
+    ovs = d.get("overs_per_side")
+    out["overs_per_side"] = _num(ovs) or None if ovs not in (None, "") else None
+    out["winner"] = _pick_ab(d.get("winner"), out, ("tie", "draw", "no result"))
+    out["toss_winner"] = _pick_ab(d.get("toss_winner"), out, ())
+    unclear = [str(x) for x in (d.get("unclear") or []) if str(x).strip()]
+
+    def opt(v, cast=int):      # None stays None (unread), otherwise a number
+        return None if v is None or str(v).strip() == "" else _num(v, cast)
+
+    inns = []
+    for n, inn in enumerate([x for x in d["innings"] if isinstance(x, dict)][:2], 1):
+        side = _pick_ab(inn.get("batting_team"), out, ())
+        if side == "unknown":
+            side = "AB"[n - 1]
+        bat = []
+        for r in inn.get("batting") or []:
+            if not isinstance(r, dict) or not str(r.get("name") or "").strip():
+                continue
+            how = re.sub(r"\s+", " ", str(r.get("how_out") or "").strip().lower().replace(".", ""))
+            how = how if how in PCB_HOW_OUT else _HOW_OUT_ALIASES.get(how, how)
+            if how not in PCB_HOW_OUT:
+                unclear.append(f"Innings {n}, {r.get('name')}: how out written as '{r.get('how_out')}'")
+                how = "caught" if str(r.get("fielder") or "").strip() else ("bowled" if r.get("bowler") else "not out")
+            dnb = how == "did not bat"
+            bat.append({"name": str(r["name"]).strip(), "how_out": how,
+                        "fielder": str(r.get("fielder") or "").strip(), "bowler": str(r.get("bowler") or "").strip(),
+                        **{c: (None if dnb else opt(r.get(c))) for c in ("runs", "balls", "fours", "sixes")}})
+        bowl = []
+        for r in inn.get("bowling") or []:
+            if not isinstance(r, dict) or not str(r.get("name") or "").strip():
+                continue
+            bowl.append({"name": str(r["name"]).strip(), "type": str(r.get("type") or "").strip(),
+                         "overs": _num(r.get("overs"), float),
+                         **{c: _num(r.get(c)) for c in ("maidens", "runs", "wickets", "wides", "no_balls")}})
+        inns.append({"batting_team": side, "total": opt(inn.get("total")), "wickets": opt(inn.get("wickets")),
+                     "overs": opt(inn.get("overs"), float), "extras": opt(inn.get("extras")),
+                     "batting": bat, "bowling": bowl})
+    if len(inns) == 1:     # one innings only (rain, abandoned): keep the other side's blank innings
+        other = "B" if inns[0]["batting_team"] == "A" else "A"
+        inns.append(next(x for x in out["innings"] if x["batting_team"] == other))
+    out["innings"] = inns
+    out["unclear"] = unclear
+    return out
+
+
 def pcb_type(t):
     """Sheet bowling type -> 'Pace' / 'Spin' (None if blank or unknown): RmF, LmF, RM -> Pace; OB, SLA, LB -> Spin."""
     t = re.sub(r"[^A-Z]", "", str(t or "").upper())
