@@ -5,5 +5,4 @@ openpyxl
 gspread
 pytesseract
 Pillow
-anthropic
-fonts-liberation 
+anthropic 
