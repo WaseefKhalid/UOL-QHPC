@@ -418,6 +418,16 @@ def enrich(m_df, bat, bowl, field=None):
     old_f = old["fielder"].fillna("").astype(str).str.strip()
     old = old[old_f != ""]
     if not old.empty:
+        # Only the OTHER side's batting rows name our fielders. Since only our team's rows are saved,
+        # our own batters' rows name the opposition's fielders — never count those as our catches
+        # (that happened for matches where we took no catch). Intra-squad: both sides are ours.
+        ours = _lookup(old["match_id"], info["our_team"]).fillna("").astype(str)
+        intra = _lookup(old["match_id"], info["our_side"]).fillna("") == "AB"
+        own_row = [team_key(t) in {team_key(x) for x in o.split(" & ") if x.strip()}
+                   for t, o in zip(old["team"].fillna("").astype(str), ours)]
+        old = old[intra | ~pd.Series(own_row, index=old.index)]
+        old_f = old["fielder"].fillna("").astype(str).str.strip()
+    if not old.empty:
         ta = _lookup(old["match_id"], info["team_a"]).fillna("")
         tb = _lookup(old["match_id"], info["team_b"]).fillna("")
         team = old["team"].fillna("").astype(str)
@@ -579,6 +589,8 @@ def match_source(match_id, date=""):
     mid = str(match_id)
     if mid.startswith("manual-"):
         return "Manual entry"
+    if mid.startswith("pcb-"):
+        return "PCB score sheet"
     if mid.startswith("ss-") or not str(date or "").strip():
         return "Screenshot"
     return "PDF"
