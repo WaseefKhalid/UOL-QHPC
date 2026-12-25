@@ -20,11 +20,11 @@ st.set_page_config(page_title="UOL QHPC Cricket Stats", page_icon="🏏", layout
 # All five .py files must be from the same update. If one wasn't replaced on GitHub, say which one
 # instead of crashing with a confusing error.
 _NEEDS = {"db.py": (db, ["get_list", "add_to_list", "rename_in_matches", "relink_names", "rename_many",
-                         "move_player_rows"]),
+                         "move_player_rows", "replace_match"]),
           "stats.py": (_stats, ["COACHES", "FORMAT_CHOICES", "resolve_name", "match_points", "split_coaches",
                                 "MATCH_KINDS"]),
           "ui.py": (ui, ["table_png", "list_png", "GRAPHICS_VERSION", "fonts_installed"]),
-          "parser.py": (_parser, ["parse_stumps_pdf", "parse_summary_image"])}
+          "parser.py": (_parser, ["parse_stumps_pdf", "parse_summary_image", "read_pcb_sheet", "pcb_type"])}
 _old = [f for f, (mod, names) in _NEEDS.items() if any(not hasattr(mod, n) for n in names)]
 if _old:
     st.error("**Update not finished:** " + ", ".join(f"`{f}`" for f in _old) + " on GitHub "
@@ -33,7 +33,8 @@ if _old:
              "Manage app → ⋮ → Reboot app.")
     st.stop()
 
-from parser import parse_stumps_pdf, parse_summary_image
+from parser import (parse_stumps_pdf, parse_summary_image, read_pcb_sheet, blank_pcb_sheet, pcb_to_parsed,
+                    pcb_checks, pcb_image, PCB_HOW_OUT, PCB_MODEL)
 from stats import (NO_FORMAT, NOT_SET, BALLS, VENUES, OUTCOMES, INTRA, MATCH_KINDS, FORMAT_CHOICES, guess_ball,
                    TOSSES, INNINGS, guess_toss, guess_innings, POINTS_RULES, match_points,
                    players_of_match, mvp_table, dismissal_breakdown, HOW_OUT_LABELS,
@@ -43,7 +44,8 @@ from stats import (NO_FORMAT, NOT_SET, BALLS, VENUES, OUTCOMES, INTRA, MATCH_KIN
                    guess_type, career_batting, career_bowling, batting_by_position, player_overview,
                    enrich, filter_rows, suggest_name_groups, search_names, team_matches, default_side,
                    team_key, duplicate_evidence, match_proof, batting_proof, find_duplicate_matches,
-                   match_source, DUP_LABELS, split_coaches, join_coaches, explode_coaches, MAX_COACHES)
+                   match_source, DUP_LABELS, split_coaches, join_coaches, explode_coaches, MAX_COACHES,
+                   overs_to_balls)
 
 
 ui.apply_theme()
@@ -209,7 +211,11 @@ def match_details(fk, mt, side, labels, known_opps, known_formats):
         elif suggested and suggested != file_opp and pick == suggested:
             cols[0].caption(f"File says “{file_opp}”")
         d["opponent"] = pick
-        d["venue"] = cols[1].radio("Venue", list(VENUES), index=None, horizontal=True, key=f"venue_{fk}")
+        gv = guess_venue(mt.get("venue_text"), labels[side], file_opp)
+        d["venue"] = cols[1].radio("Venue", list(VENUES), index=VENUES.index(gv) if gv else None, horizontal=True,
+                                   key=f"venue_{fk}")
+        if gv and d["venue"] == gv:
+            cols[1].caption("From the score sheet")
         g = guess_outcome(mt.get("result"), mt["team_a"], mt["team_b"], side)
         d["outcome"] = cols[2].selectbox("Result for us", list(OUTCOMES), key=f"out_{fk}_{side}",
                                          index=OUTCOMES.index(g) if g else None, placeholder="Pick…")
@@ -225,7 +231,8 @@ def match_details(fk, mt, side, labels, known_opps, known_formats):
     cols = st.columns(4 if normal else 3)
     file_fmt = (mt.get("format") or "").strip()
     fmt_opts = list(FORMATS) + [FMT_OTHER]
-    fmt = cols[0].selectbox("Match format", fmt_opts, index=None, key=f"fmt_{fk}", placeholder="Pick…")
+    fmt = cols[0].selectbox("Match format", fmt_opts, index=fmt_opts.index(file_fmt) if file_fmt in FORMATS else None,
+                            key=f"fmt_{fk}", placeholder="Pick…")
     if fmt == FMT_OTHER:
         fmt = " ".join(cols[0].text_input("Format", key=f"fmtt_{fk}", placeholder="Type your own format",
                                           label_visibility="collapsed").split())
@@ -857,17 +864,453 @@ if IS_ADMIN:
                        "health": f"🩺  Data health ({n_issues})" if n_issues else "🩺  Data health ✓"})
 TABS = dict(zip(TAB_LABELS, st.tabs(list(TAB_LABELS.values()))))
 
+# ---------------- Edit a saved match (hand-entered / PCB score sheet) ----------------
+EDIT_HOW_OUT = ["caught", "caught & bowled", "bowled", "lbw", "run out", "stumped", "not out", "other"]
+EDIT_FIELDING = ["caught", "caught & bowled", "stumped", "run out"]
+
+
+def _edit_label(r):
+    d = f"{r['date_dt']:%d %b %Y}" if pd.notna(r["date_dt"]) else "No date"
+    vs = f"{r['team_a']} vs {r['team_b']}"
+    return f"{d} · {vs} · {match_source(r['match_id'], r['date'])}"
+
+
+@st.fragment
+def edit_match_section():
+    st.subheader("✏️ Edit a match")
+    st.caption("For matches entered by hand or read from a PCB score sheet. Fix the details, batting, bowling or "
+               "catches, then press Save — the whole match is rewritten with what's in the tables.")
+    flash("edit_done")
+    ids = matches["match_id"].astype(str)
+    ed = matches[ids.str.startswith("manual-") | ids.str.startswith("pcb-")]
+    if ed.empty:
+        st.caption("No hand-entered or PCB score-sheet matches yet.")
+        return
+    ed = ed.sort_values("date_dt", ascending=False, na_position="last")
+    labels = {str(r["match_id"]): _edit_label(r) for _, r in ed.iterrows()}
+    mid = st.selectbox("Match to edit", list(labels), index=None, format_func=lambda x: labels.get(x, x),
+                       key="ed_pick", placeholder="Pick a match…")
+    if not mid:
+        return
+    r = ed[ed["match_id"].astype(str) == mid].iloc[0]
+    k = f"{short_hash(mid)}_{st.session_state.get('ed_ver', 0)}"
+    side = r["our_side"]
+    intra = side == "AB"
+    sides = {"A": str(r["team_a"]), "B": str(r["team_b"])}
+
+    st.markdown("**Match details**")
+    c = st.columns(3)
+    try:
+        d0 = dt.date.fromisoformat(str(r["date"])[:10])
+    except ValueError:
+        d0 = None
+    day = c[0].date_input("Date", value=d0, key=f"ed_date_{k}", format="DD/MM/YYYY")
+    fmts = list(dict.fromkeys(list(FORMATS) + ([r["format"]] if str(r["format"]).strip() else [])))
+    fmt = c[1].selectbox("Match format", fmts, key=f"ed_fmt_{k}",
+                         index=fmts.index(r["format"]) if r["format"] in fmts else None, placeholder="Pick…")
+    ov0 = _int(r.get("overs")) or None
+    overs = c[2].number_input("Overs per side", min_value=1, max_value=200, step=1, value=ov0, key=f"ed_ov_{k}")
+    c = st.columns(4)
+    ta = c[0].text_input("Team A", value=sides["A"], key=f"ed_ta_{k}")
+    sa = c[1].text_input("Team A score", value=str(r["score_a"] or ""), key=f"ed_sa_{k}",
+                         placeholder="e.g. 201-9 in 35.0 overs")
+    tb = c[2].text_input("Team B", value=sides["B"], key=f"ed_tb_{k}")
+    sb = c[3].text_input("Team B score", value=str(r["score_b"] or ""), key=f"ed_sb_{k}")
+    res = st.text_input("Result line", value=str(r["result"] or ""), key=f"ed_res_{k}",
+                        placeholder="e.g. MODEL TOWN GYMKHANA won by 11 runs")
+    c = st.columns(5 if not intra else 2)
+    ball = c[0].radio("Ball", list(BALLS), horizontal=True, key=f"ed_ball_{k}",
+                      index=BALLS.index(r["ball"]) if r["ball"] in BALLS else None)
+    coach_now = split_coaches(r["coach"])
+    coach = c[1].multiselect(f"Coach (up to {MAX_COACHES})", list(dict.fromkeys(list(COACH_LIST) + coach_now)),
+                             default=coach_now, max_selections=MAX_COACHES, key=f"ed_coach_{k}")
+    if not intra:
+        venue = c[2].radio("Venue", list(VENUES), horizontal=True, key=f"ed_venue_{k}",
+                           index=VENUES.index(r["venue"]) if r["venue"] in VENUES else None)
+        outcome = c[3].selectbox("Result for us", list(OUTCOMES), key=f"ed_out_{k}",
+                                 index=OUTCOMES.index(r["outcome"]) if r["outcome"] in OUTCOMES else None)
+        toss = c[4].radio("Toss", list(TOSSES), horizontal=True, key=f"ed_toss_{k}", format_func=lambda t: f"{t} toss",
+                          index=TOSSES.index(r["toss_result"]) if r["toss_result"] in TOSSES else None)
+        inn = st.radio("Our innings", list(INNINGS), horizontal=True, key=f"ed_inn_{k}",
+                       index=INNINGS.index(r["innings"]) if r["innings"] in INNINGS else None)
+
+    new_names = {"A": ta.strip() or sides["A"], "B": tb.strip() or sides["B"]}
+    side_opts = [new_names["A"], new_names["B"]]
+
+    def side_name(team):          # a row's team, renamed with its side if the team name changed
+        s_ = db.side_of(team, sides["A"], sides["B"])
+        return new_names[s_]
+    ours_name = new_names[side] if side in ("A", "B") else None
+
+    def frame(df, cols, nums):
+        out = df.reindex(columns=cols).copy()
+        for col in cols:
+            out[col] = pd.to_numeric(out[col], errors="coerce") if col in nums else out[col].fillna("").astype(str)
+        return out.reset_index(drop=True)
+
+    intc = lambda label: st.column_config.NumberColumn(label, min_value=0, step=1, format="%d")
+    side_col = {"team": st.column_config.SelectboxColumn("Side", options=side_opts, required=True)}
+
+    b = bat_all[bat_all["match_id"].astype(str) == mid].copy()
+    b["team"] = b["team"].map(side_name)
+    b = b.sort_values(["team", "pos"]) if "pos" in b else b
+    bat_cols = (["team"] if intra else []) + ["player", "how_out", "fielder", "bowler", "runs", "balls", "fours",
+                                               "sixes", "pos", "scorecard_name"]
+    st.markdown("**Batting**")
+    bat = st.data_editor(
+        frame(b, bat_cols, {"runs", "balls", "fours", "sixes", "pos"}), num_rows="dynamic", hide_index=True,
+        width="stretch", key=f"ed_bat_{k}", height=35 * (len(b) + 2) + 3, column_order=[x for x in bat_cols if x != "scorecard_name"],
+        column_config={**(side_col if intra else {}),
+                       "player": st.column_config.TextColumn("Player", width="medium"),
+                       "how_out": st.column_config.SelectboxColumn("How out", options=EDIT_HOW_OUT),
+                       "fielder": st.column_config.TextColumn("Caught / run out by"),
+                       "bowler": st.column_config.TextColumn("Bowler"),
+                       "runs": intc("R"), "balls": intc("B"), "fours": intc("4s"), "sixes": intc("6s"),
+                       "pos": intc("Pos")})
+
+    w = bowl_all[bowl_all["match_id"].astype(str) == mid].copy()
+    w["team"] = w["team"].map(side_name)
+    bowl_cols = (["team"] if intra else []) + ["player", "overs", "maidens", "runs", "wickets", "wides", "no_balls",
+                                                "scorecard_name"]
+    st.markdown("**Bowling**")
+    bowl = st.data_editor(
+        frame(w, bowl_cols, {"overs", "maidens", "runs", "wickets", "wides", "no_balls"}), num_rows="dynamic",
+        hide_index=True, width="stretch", key=f"ed_bowl_{k}", height=35 * (len(w) + 2) + 3, column_order=[x for x in bowl_cols if x != "scorecard_name"],
+        column_config={**(side_col if intra else {}),
+                       "player": st.column_config.TextColumn("Player", width="medium"),
+                       "overs": st.column_config.NumberColumn("O", min_value=0.0, step=0.1, format="%.1f"),
+                       "maidens": intc("M"), "runs": intc("R"), "wickets": intc("W"), "wides": intc("Wd"),
+                       "no_balls": intc("Nb")})
+
+    f = field_all[field_all["match_id"].astype(str) == mid].copy()
+    f["team"] = f["team"].map(side_name)
+    field_cols = (["team"] if intra else []) + ["player", "dismissal", "scorecard_name"]
+    st.markdown("**Catches, stumpings and run-outs** (our fielders)")
+    field = st.data_editor(
+        frame(f, field_cols, set()), num_rows="dynamic", hide_index=True, width="stretch", key=f"ed_field_{k}",
+        column_order=[x for x in field_cols if x != "scorecard_name"],
+        column_config={**(side_col if intra else {}),
+                       "player": st.column_config.TextColumn("Fielder", width="medium"),
+                       "dismissal": st.column_config.SelectboxColumn("How", options=EDIT_FIELDING)})
+
+    def team_of(rec):
+        return (rec.get("team") or new_names["A"]) if intra else ours_name
+
+    def sc(rec):
+        v = _text(rec.get("scorecard_name"))
+        return v if v and v.lower() != "nan" else _text(rec.get("player"))
+
+    bat_rows, bowl_rows, field_rows = [], [], []
+    for rec in bat.to_dict("records"):
+        if not _text(rec.get("player")):
+            continue
+        runs, balls = _int(rec.get("runs")), _int(rec.get("balls"))
+        how = rec.get("how_out") if rec.get("how_out") in EDIT_HOW_OUT else "other"
+        bat_rows.append({"team": team_of(rec), "player": _text(rec["player"]), "how_out": how,
+                         "fielder": _text(rec.get("fielder")), "bowler": _text(rec.get("bowler")),
+                         "runs": runs, "balls": balls, "fours": _int(rec.get("fours")), "sixes": _int(rec.get("sixes")),
+                         "sr": round(runs / balls * 100, 2) if balls else 0, "pos": _int(rec.get("pos")) or "",
+                         "scorecard_name": sc(rec)})
+    for rec in bowl.to_dict("records"):
+        if not _text(rec.get("player")):
+            continue
+        ov, runs = _float(rec.get("overs")), _int(rec.get("runs"))
+        balls = overs_to_balls(ov)
+        bowl_rows.append({"team": team_of(rec), "player": _text(rec["player"]), "overs": ov,
+                          "maidens": _int(rec.get("maidens")), "runs": runs, "wickets": _int(rec.get("wickets")),
+                          "econ": round(runs / (balls / 6), 2) if balls else 0, "dots": 0, "fours_conceded": 0,
+                          "sixes_conceded": 0, "wides": _int(rec.get("wides")), "no_balls": _int(rec.get("no_balls")),
+                          "scorecard_name": sc(rec)})
+    for rec in field.to_dict("records"):
+        if not _text(rec.get("player")):
+            continue
+        field_rows.append({"team": team_of(rec), "player": _text(rec["player"]),
+                           "dismissal": rec.get("dismissal") if rec.get("dismissal") in EDIT_FIELDING else "caught",
+                           "scorecard_name": sc(rec)})
+
+    known = set(db.squad_names()) | set(bat_all["player"]) | set(bowl_all["player"]) | set(field_all["player"])
+    fresh = sorted({x["player"] for x in bat_rows + bowl_rows + field_rows} - known)
+    if fresh:
+        st.caption("⚠️ New name(s), not in the squad list or any saved match: " + ", ".join(fresh)
+                   + ". Check the spelling — or add them to the squad list first.")
+    no_type = sorted({x["player"] for x in bowl_rows} - set(types))
+    bt_pick = {}
+    if no_type:
+        st.markdown("**New bowlers — pace or spin?**")
+        g = st.columns(3)
+        for i, nm in enumerate(no_type):
+            bt_pick[nm] = g[i % 3].radio(nm, ["Pace", "Spin"], horizontal=True, index=None, key=f"ed_bt_{k}_{short_hash(nm)}")
+    missing = [x for x, v in (("format", fmt), ("ball", ball), ("date", day)) if not v]
+    if not intra:
+        missing += [x for x, v in (("venue", venue), ("result for us", outcome), ("toss", toss), ("innings", inn)) if not v]
+    if missing:
+        st.caption("Still to fill in: " + ", ".join(missing))
+    if any(v is None for v in bt_pick.values()):
+        st.caption("Pick pace or spin for the new bowler(s).")
+
+    if st.button(f"💾  Save changes to this match", type="primary", key=f"ed_save_{k}",
+                 disabled=bool(missing) or any(v is None for v in bt_pick.values())):
+        fields = {"date": str(day), "format": fmt, "overs": str(int(overs)) if overs else "", "ball": ball,
+                  "coach": join_coaches(coach), "team_a": new_names["A"], "team_b": new_names["B"],
+                  "score_a": sa.strip(), "score_b": sb.strip(), "result": res.strip(),
+                  "our_team": new_names[side] if side in ("A", "B") else r["our_team"]}
+        if intra:
+            fields["our_team"] = f"{new_names['A']} & {new_names['B']}"
+        else:
+            fields.update({"venue": venue, "outcome": outcome, "toss_result": toss, "innings": inn})
+        import gspread
+        try:
+            with st.spinner("Saving the match…"):
+                if bt_pick:
+                    db.set_bowling_types(bt_pick)
+                n = db.replace_match(mid, fields, bat_rows, bowl_rows, field_rows)
+        except gspread.exceptions.APIError:
+            st.error("Google Sheets is busy (too many changes in a minute). Wait a minute and press Save again — "
+                     "nothing was lost.")
+            return
+        st.session_state["edit_done"] = (f"Saved: {n['batting']} batting, {n['bowling']} bowling and "
+                                         f"{n['fielding']} fielding entries.")
+        st.session_state["ed_ver"] = st.session_state.get("ed_ver", 0) + 1
+        st.rerun(scope="app")
+
+
+# ---------------- PCB official score sheets ----------------
+PCB_TEAMS = ["Maverick"]     # our side on PCB score sheets (Maverick Cricket Club)
+PCB_BAT_COLS = ["name", "how_out", "fielder", "bowler", "runs", "balls", "fours", "sixes"]
+PCB_BOWL_COLS = ["name", "type", "overs", "maidens", "runs", "wickets", "wides", "no_balls"]
+GENERIC_TEAM_WORDS = {"cricket", "club", "cc", "c", "gymkhana", "academy", "ground", "team", "the", "of", "and"}
+
+
+class _Upload:
+    """Looks like an uploaded file to the save pipeline (name, size, getvalue)."""
+    def __init__(self, name, data):
+        self.name, self._data, self.size = name, data, len(data)
+
+    def getvalue(self):
+        return self._data
+
+
+def _pcb_api():
+    """(api key, model) when Claude can read sheets here, else (None, reason)."""
+    key = _secret("anthropic_api_key")
+    if not key:
+        return None, "no key"
+    try:
+        import anthropic  # noqa: F401
+    except ImportError:
+        return None, "no package"
+    return key, (_secret("pcb_model") or PCB_MODEL)
+
+
+def _pcb_df(rows, cols, nums):
+    df = pd.DataFrame(rows or [], columns=cols).reindex(columns=cols)
+    for c in cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce") if c in nums else df[c].fillna("").astype(str)
+    return df
+
+
+def _pcb_rows(df):
+    return [{k: (None if v is None or (isinstance(v, float) and pd.isna(v)) or v is pd.NA else v)
+             for k, v in rec.items()} for rec in df.to_dict("records")]
+
+
+def _pcb_image_bytes(raw, name):
+    return pcb_image(raw, name) if name.lower().endswith(".pdf") else raw
+
+
+def guess_venue(venue_text, ours, opp):
+    """'Home' / 'Away' from the 'Played at' line: whose name is in the ground's name (None if unclear)."""
+    words = set(team_key(venue_text).split())
+    if not words:
+        return None
+    mine = [w for w in team_key(ours).split() if w not in GENERIC_TEAM_WORDS]
+    theirs = [w for w in team_key(opp).split() if w not in GENERIC_TEAM_WORDS][:2]
+    if mine and all(w in words for w in mine):
+        return "Home"
+    if theirs and all(w in words for w in theirs):
+        return "Away"
+    return None
+
+
+def pcb_review(fid, name, raw, entry, api_key, model, store):
+    """Editable copy of one score sheet next to its photo. Returns parsed match data once ticked as checked."""
+    sheet, ver = entry["sheet"], entry["ver"]
+    k = f"{fid}_{ver}"
+    c_img, c_info = st.columns([5, 6], gap="medium")
+    with c_img:
+        st.image(_pcb_image_bytes(raw, name), width="stretch")
+        st.caption("Click ⤢ on the photo to see it full size.")
+    with c_info:
+        if entry.get("source") == "read":
+            st.caption("Read by Claude — check every name and number against the photo before adding it.")
+        unclear = [str(x) for x in sheet.get("unclear") or [] if str(x).strip()]
+        if unclear:
+            st.warning("Couldn't read clearly — check these:\n" + "\n".join(f"- {x}" for x in unclear))
+        a1, a2 = st.columns(2)
+        ta = a1.text_input("Team A (written first)", value=sheet.get("team_a") or "", key=f"pcb_ta_{k}")
+        tb = a2.text_input("Team B (after VS)", value=sheet.get("team_b") or "", key=f"pcb_tb_{k}")
+        names = {"A": ta.strip() or "Team A", "B": tb.strip() or "Team B"}
+        b1, b2, b3 = st.columns(3)
+        try:
+            d0 = dt.date.fromisoformat(str(sheet.get("date") or "")[:10])
+        except ValueError:
+            d0 = None
+        day = b1.date_input("Date", value=d0, key=f"pcb_date_{k}", format="DD/MM/YYYY")
+        ovs = b2.number_input("Overs per side", min_value=1, max_value=200, step=1, key=f"pcb_ovs_{k}",
+                              value=int(sheet["overs_per_side"]) if sheet.get("overs_per_side") else None)
+        mom = b3.text_input("Man of the match", value=sheet.get("man_of_the_match") or "", key=f"pcb_mom_{k}")
+        venue = st.text_input("Played at", value=sheet.get("venue") or "", key=f"pcb_venue_{k}")
+        r1, r2, r3 = st.columns(3)
+        w_opts = ["A", "B", "tie", "draw", "no result", "unknown"]
+        win = r1.selectbox("Winner", w_opts, key=f"pcb_win_{k}",
+                           index=w_opts.index(sheet.get("winner")) if sheet.get("winner") in w_opts else 5,
+                           format_func=lambda w: names.get(w) or ("Not sure" if w == "unknown" else w.capitalize()))
+        margin = r2.text_input("Won by", value=sheet.get("margin") or "", key=f"pcb_margin_{k}",
+                               placeholder="e.g. 11 runs")
+        t_opts = ["A", "B", "unknown"]
+        toss = r3.selectbox("Toss won by", t_opts, key=f"pcb_toss_{k}",
+                            index=t_opts.index(sheet.get("toss_winner")) if sheet.get("toss_winner") in t_opts else 2,
+                            format_func=lambda w: names.get(w, "Not sure"))
+        checks_box = st.container()
+
+    innings = sheet.get("innings") or blank_pcb_sheet()["innings"]
+    cur_inns = []
+    for n, inn in enumerate(innings, 1):
+        head = st.empty()
+        h = st.columns([3, 1, 1, 1, 1])
+        bt0 = inn.get("batting_team") if inn.get("batting_team") in ("A", "B") else "AB"[min(n - 1, 1)]
+        bt = h[0].selectbox("Batting", ["A", "B"], index="AB".index(bt0), format_func=names.get,
+                            key=f"pcb_bt_{k}_{n}")
+        num = lambda v, f=int: f(v) if v not in (None, "") else None
+        tot = h[1].number_input("Total", min_value=0, step=1, value=num(inn.get("total")), key=f"pcb_tot_{k}_{n}")
+        wk = h[2].number_input("Wickets", min_value=0, max_value=10, step=1, value=num(inn.get("wickets")),
+                               key=f"pcb_wk_{k}_{n}")
+        ov = h[3].number_input("Overs", min_value=0.0, step=0.1, format="%.1f", value=num(inn.get("overs"), float),
+                               key=f"pcb_ov_{k}_{n}")
+        ex = h[4].number_input("Extras", min_value=0, step=1, value=num(inn.get("extras")), key=f"pcb_ex_{k}_{n}")
+        head.markdown(f"**Innings {n} — {names[bt]} batting**")
+        fit = lambda rows: 35 * (len(rows or []) + 2) + 3
+        intc = lambda label: st.column_config.NumberColumn(label, min_value=0, step=1, format="%d")
+        bat = st.data_editor(
+            _pcb_df(inn.get("batting"), PCB_BAT_COLS, {"runs", "balls", "fours", "sixes"}),
+            num_rows="dynamic", hide_index=True, width="stretch", key=f"pcb_bat_{k}_{n}",
+            height=fit(inn.get("batting")),
+            column_config={"name": st.column_config.TextColumn("Batter", width="medium"),
+                           "how_out": st.column_config.SelectboxColumn("How out", options=PCB_HOW_OUT),
+                           "fielder": st.column_config.TextColumn("Caught / run out by"),
+                           "bowler": st.column_config.TextColumn("Bowler"),
+                           "runs": intc("R"), "balls": intc("B"), "fours": intc("4s"), "sixes": intc("6s")})
+        other = "B" if bt == "A" else "A"
+        st.caption(f"{names[other]} bowling")
+        bowl = st.data_editor(
+            _pcb_df(inn.get("bowling"), PCB_BOWL_COLS, {"overs", "maidens", "runs", "wickets", "wides", "no_balls"}),
+            num_rows="dynamic", hide_index=True, width="stretch", key=f"pcb_bowl_{k}_{n}",
+            height=fit(inn.get("bowling")),
+            column_config={"name": st.column_config.TextColumn("Bowler", width="medium"),
+                           "type": st.column_config.TextColumn("Type", help="As on the sheet: RmF, LmF = pace; OB, SLA, LB = spin"),
+                           "overs": st.column_config.NumberColumn("O", min_value=0.0, step=0.1, format="%.1f"),
+                           "maidens": intc("M"), "runs": intc("R"), "wickets": intc("W"),
+                           "wides": intc("Wd"), "no_balls": intc("Nb")})
+        cur_inns.append({"batting_team": bt, "total": tot, "wickets": wk, "overs": ov, "extras": ex,
+                         "batting": _pcb_rows(bat), "bowling": _pcb_rows(bowl)})
+    cur = {"team_a": ta, "team_b": tb, "date": str(day) if day else "", "venue": venue,
+           "overs_per_side": int(ovs) if ovs else None, "winner": win, "margin": margin, "toss_winner": toss,
+           "man_of_the_match": mom, "innings": cur_inns}
+    with checks_box:
+        checks = pcb_checks(cur)
+        bad = [m for ok_, m in checks if not ok_]
+        if checks and not bad:
+            st.success("✅ All checks add up — runs, wickets and overs in both innings.")
+        elif bad:
+            st.warning("**Doesn't add up — check these against the photo:**\n" + "\n".join(f"- {m}" for m in bad))
+        if checks:
+            with st.expander("All checks"):
+                st.markdown("  \n".join(f"{'✅' if ok_ else '⚠️'} {m}" for ok_, m in checks))
+    f1, f2 = st.columns([3, 1], vertical_alignment="center")
+    ok = f1.checkbox("✅  I've checked this against the sheet — add it to the matches below", key=f"pcb_ok_{k}")
+    if api_key and f2.button("🔄  Read again", key=f"pcb_again_{k}", help="Reads the photo again (costs a few cents)."):
+        try:
+            with st.spinner("Reading the score sheet again…"):
+                sheet2, usage = read_pcb_sheet(raw, name, api_key, model)
+            store[fid] = {"sheet": sheet2, "ver": ver + 1, "usage": usage, "source": "read"}
+            st.rerun()
+        except Exception as e:
+            f2.error(f"Couldn't read it: {str(e)[:160]}")
+    if not any(team_matches(names[x], PCB_TEAMS) for x in "AB"):
+        f1.caption("Neither team looks like Maverick — you'll pick your side below.")
+    if not ok:
+        return None
+    if not (ta.strip() and tb.strip()) or not day:
+        st.warning("Fill in both team names and the date first.")
+        return None
+    return pcb_to_parsed(cur)
+
+
+def pcb_section():
+    """Upload PCB score sheets, read them with Claude (or type them in), check them, and hand them to
+    the save list. Returns [(name, 'PCB sheet', upload, parsed)]."""
+    api_key, model = _pcb_api()
+    st.caption("A photo or scan of the PCB official score sheet. **Maverick Cricket Club is our team** on these "
+               "sheets — its players are saved, and the match is set as a PCB Official Club Cricket Match.")
+    if not api_key:
+        st.info("Reading the handwriting automatically needs an Anthropic API key: add "
+                "`anthropic_api_key = \"…\"` to the app's Secrets"
+                + (" and `anthropic` to requirements.txt" if model == "no package" else "")
+                + ". Until then, choose **Type it in myself** and copy the sheet into the tables — the photo is shown "
+                  "beside them.")
+    ups = st.file_uploader("PCB score sheet(s) — photo or scan", type=["jpg", "jpeg", "png", "webp", "pdf"],
+                           accept_multiple_files=True, key=f"pcb_up_{st.session_state.get('up_n', 0)}")
+    store = st.session_state.setdefault("pcb_sheets", {})
+    ready = []
+    for u in ups or []:
+        raw = u.getvalue()
+        fid = short_hash(f"{u.name}-{u.size}")
+        entry = store.get(fid)
+        with st.container(border=True):
+            st.markdown(f"**📋 {u.name}**")
+            if entry is None:
+                c1, c2 = st.columns([5, 6], gap="medium")
+                try:
+                    c1.image(_pcb_image_bytes(raw, u.name), width="stretch")
+                except Exception:
+                    c1.caption("Couldn't show this file.")
+                if api_key:
+                    c2.markdown("Claude reads the handwriting (about 20–40 seconds, roughly 3–4 US cents a sheet). "
+                                "You check and correct it before anything is saved.")
+                    if c2.button("📖  Read this sheet", key=f"pcb_read_{fid}", type="primary"):
+                        try:
+                            with st.spinner("Reading the score sheet…"):
+                                sheet, usage = read_pcb_sheet(raw, u.name, api_key, model)
+                        except Exception as e:
+                            c2.error(f"Couldn't read it: {str(e)[:200]}. Try a clearer photo, or type it in.")
+                        else:
+                            store[fid] = {"sheet": sheet, "ver": 1, "usage": usage, "source": "read"}
+                            st.rerun()
+                if c2.button("✍️  Type it in myself", key=f"pcb_blank_{fid}"):
+                    store[fid] = {"sheet": blank_pcb_sheet(), "ver": 1, "source": "blank"}
+                    st.rerun()
+                continue
+            parsed = pcb_review(fid, u.name, raw, entry, api_key, model, store)
+            if parsed:
+                ready.append((u.name, "PCB sheet", _Upload(u.name, raw), parsed))
+    return ready
+
+
 # ---------------- Add matches ----------------
 if IS_ADMIN:
     with TABS["add"]:
         flash("add_done", balloons=True)
-        up_key = f"uploads_{st.session_state.get('up_n', 0)}"
-        ups = st.file_uploader(
-            "Drop in one or more files — STUMPS PDFs and/or summary screenshots",
-            type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True, key=up_key)
+        sub = st.tabs(["📄  STUMPS PDF / screenshot", "📋  PCB score sheet", "✍️  Enter by hand"])
+        with sub[0]:
+            up_key = f"uploads_{st.session_state.get('up_n', 0)}"
+            ups = st.file_uploader(
+                "Drop in one or more files — STUMPS PDFs and/or summary screenshots",
+                type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True, key=up_key)
+        with sub[1]:
+            pcb_items = pcb_section()
 
         files = sorted(ups or [], key=lambda u: not u.name.lower().endswith(".pdf"))  # PDFs first
-        if files:
+        if files or pcb_items:
             parsed = st.session_state.setdefault("parsed", {})
             items = []
             for u in files:
@@ -880,7 +1323,10 @@ if IS_ADMIN:
                                            else parse_summary_image(io.BytesIO(u.getvalue())))
                     except Exception as e:
                         parsed[key] = {"error": str(e)}
-                items.append((u.name, is_pdf, u, parsed[key]))
+                items.append((u.name, "PDF" if is_pdf else "Screenshot", u, parsed[key]))
+            items += pcb_items
+            if pcb_items:
+                st.markdown("#### Matches to save")
 
             # ---- sort every file into: new / duplicate of a saved match / duplicate of another file here
             rank = {"certain": 0, "likely": 1, "possible": 2}
@@ -889,8 +1335,7 @@ if IS_ADMIN:
             saved_bat = {mid: g for mid, g in bat_all.groupby("match_id")}
             empty_bat = pd.DataFrame(columns=["team", "player", "runs", "balls"])
             errors, cards, kept = [], [], []
-            for name, is_pdf, u, p in items:
-                kind = "PDF" if is_pdf else "Screenshot"
+            for name, kind, u, p in items:
                 if "error" in p:
                     errors.append({"File": name, "Type": kind, "Problem": str(p["error"])[:80]})
                     continue
@@ -961,7 +1406,8 @@ if IS_ADMIN:
                                        align_rows(p["batting"], other_bat), other_bat, c["reasons"])
                     side, details = None, {}
                     if action in ("new", "replace"):
-                        default = default_side(mt["team_a"], mt["team_b"], our_names)
+                        default = default_side(mt["team_a"], mt["team_b"],
+                                               our_names + (PCB_TEAMS if kind == "PCB sheet" else []))
                         side = ctrl.selectbox(
                             f"Your team in {name}", list(labels), format_func=labels.get,
                             index=list(labels).index(default) if default else None,
@@ -992,8 +1438,8 @@ if IS_ADMIN:
                            "sidebar and it'll be picked automatically.")
 
             # screenshots: show image next to what OCR read, so you can eyeball before saving
-            for name, is_pdf, u, p in items:
-                if not is_pdf and "error" not in p and p["batting"]:
+            for name, kind, u, p in items:
+                if kind == "Screenshot" and "error" not in p and p["batting"]:
                     with st.expander(f"Check what was read from {name}"):
                         ic, dc = st.columns([1, 1])
                         ic.image(u.getvalue(), width="stretch")
@@ -1028,6 +1474,8 @@ if IS_ADMIN:
                                   for p, sides in to_save for r in db.rows_for(p, sides)[2]
                                   if r["player"] not in names_missing      # asked once you've said who it is
                                   and name_map.get(r["player"], r["player"]) not in types})
+            sheet_types = {name_map.get(r["player"], r["player"]): r["sheet_type"]
+                           for p, sides in to_save for r in db.rows_for(p, sides)[2] if r.get("sheet_type")}
             bowl_choice = {}
             if new_bowlers:
                 with st.container(border=True):
@@ -1036,6 +1484,8 @@ if IS_ADMIN:
                     grid = st.columns(3)
                     for i, name in enumerate(new_bowlers):
                         guess, like = guess_type(name, types)
+                        if name in sheet_types:
+                            guess, like = sheet_types[name], "the score sheet"
                         with grid[i % 3]:
                             bowl_choice[name] = st.radio(
                                 name, ["Pace", "Spin"], horizontal=True, key=f"bt_{short_hash(name)}",
@@ -1070,13 +1520,14 @@ if IS_ADMIN:
                     + (f" Added {len(new_squad)} new player(s) to the squad list." if new_squad else "")
                     + (f" Skipped {skipped}." if skipped else ""))
                 st.session_state.parsed = {}
+                st.session_state.pop("pcb_sheets", None)
                 st.session_state.pop("coach_keys", None)
                 st.session_state["up_n"] = st.session_state.get("up_n", 0) + 1  # empties the uploader
                 st.rerun()
             elif cards and not to_save and not pending:
                 st.caption("Nothing to save — every file is skipped.")
 
-        with st.expander("Add a match by hand (fallback if a screenshot won't read)"):
+        with sub[2]:
             st.caption("Enter your team's players only. Leave blanks as 0. Enter batters in batting order. "
                        "Names that clearly match the squad list are saved with the full name.")
             mc1, mc2 = st.columns(2)
@@ -1934,6 +2385,8 @@ if IS_ADMIN:
                 db.update_matches(changes)
                 st.session_state["ball_done"] = f"Updated {len(changes)} match(es)."
                 st.rerun()
+        st.divider()
+        edit_match_section()
         st.divider()
         if st.button("⬇️  Build Excel export"):
             out = "/tmp/uol-qhpc-cricket-db.xlsx"
